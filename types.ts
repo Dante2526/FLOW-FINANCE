@@ -87,7 +87,8 @@ export interface UserProfile {
   avatarUrl: string;
   isPro?: boolean; // New PRO status flag
   subscriptionExpiry?: string; // ISO Date string for subscription expiration
-  pushSubscription?: any; // For cloud notifications status
+  pushSubscription?: any; // For cloud notifications status (Web Push)
+  fcmToken?: string | null; // Token FCM do Android nativo (users.profile.fcmToken)
   autoCreateMonth?: boolean; // Formato automático de mês
 }
 

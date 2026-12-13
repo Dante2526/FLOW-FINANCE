@@ -155,7 +155,7 @@ const EditProfileModal: React.FC<Props> = ({ isOpen, onClose, onSave, onLogout, 
                         : 'border-transparent opacity-100 hover:opacity-80'
                       } ${isLocked ? 'opacity-50 bg-black/40' : 'bg-white/5'}`}
                   >
-                    <img src={url} alt="Avatar" className={`w-full h-full object-cover ${isLocked ? 'blur-[2px] grayscale' : ''}`} />
+                    <img src={url} alt="Avatar" loading="lazy" decoding="async" className={`w-full h-full object-cover ${isLocked ? 'blur-[2px] grayscale' : ''}`} />
 
                     {isLocked && (
                       <div className="absolute inset-0 flex items-center justify-center bg-black/20">

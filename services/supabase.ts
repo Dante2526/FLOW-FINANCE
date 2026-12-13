@@ -32,7 +32,7 @@ export const setCachedAuthUserId = (id: string | null): void => { cachedAuthUser
 
 // --- HELPERS DE CONVERSÃO ---
 
-const toCamelCase = (obj: any): any => {
+export const toCamelCase = (obj: any): any => {
   if (obj === null || obj === undefined) return obj;
   if (Array.isArray(obj)) return obj.map(v => toCamelCase(v));
   if (obj.constructor === Object) {
@@ -177,29 +177,28 @@ export const deleteUser = async (email: string) => {
 
 // --- DATA SYNC ---
 
-export const loadUserData = async (email: string) => {
-  try {
-    const userId = await getAuthUserId();
-    const [userRes, txRes, accRes, monRes, invRes, ltRes, notRes] = await Promise.all([
-      supabase.from('users').select('*').eq('email', email.toLowerCase().trim()).single(),
-      supabase.from('transactions').select('*').eq('user_id', userId).order('created_at', { ascending: false }),
-      supabase.from('accounts').select('*').eq('user_id', userId),
-      supabase.from('months').select('*').eq('user_id', userId),
-      supabase.from('investments').select('*').eq('user_id', userId),
-      supabase.from('long_term').select('*').eq('user_id', userId),
-      supabase.from('notifications').select('*').eq('user_id', userId).order('created_at', { ascending: false })
-    ]);
+// Colunas explícitas (sem select('*')): payload menor e sem trazer campos pesados
+// que a tela não usa — em especial months.notepad_drawing (base64), buscado
+// preguiçosamente só do mês ativo via loadMonthNotepad.
+const USER_COLUMNS = 'email, name, profile, cdi_rate, app_language, push_subscription';
+const TRANSACTION_COLUMNS = 'id, user_id, name, date, amount, type, payment_method, logo_type, paid, month, year, created_at';
+const ACCOUNT_COLUMNS = 'id, user_id, name, balance, color_theme, month, year';
+const MONTH_COLUMNS = 'id, user_id, month, year, notepad_content';
+const INVESTMENT_COLUMNS = 'id, user_id, name, institution, type, amount, quantity, yield_rate, last_yield_date, created_at';
+const LONG_TERM_COLUMNS = 'id, user_id, title, total_amount, installments_count, start_date, installments_paid, monthly_amount, installments_history, installments_dates';
+const NOTIFICATION_COLUMNS = 'id, user_id, title, message, date, read, type, created_at';
+export const NOTIFICATIONS_LIMIT = 100;
 
-    const user = userRes.data || {};
-    
-    let profile = user.profile || {};
+// Extrai do registro de users tudo que o App consome (profile limpo + campos do JSONB).
+export const parseUserRow = (user: any) => {
+    let profile = user?.profile || {};
     if (profile.profile && typeof profile.profile === 'object') {
         profile = { ...profile, ...profile.profile };
     }
 
     // *** FIX: Manually read from top-level `push_subscription` column
     // and map it to the `pushSubscription` field inside the app's profile state object.
-    profile.pushSubscription = user.push_subscription || null;
+    profile = { ...profile, pushSubscription: user?.push_subscription || null, fcmToken: profile.fcmToken || null };
 
     if (profile.isPro && profile.subscriptionExpiry) {
         const expiry = new Date(profile.subscriptionExpiry);
@@ -220,12 +219,30 @@ export const loadUserData = async (email: string) => {
 
     return {
         profile: cleanProfile,
-        cdiRate: user.cdi_rate ?? 11.25,
-        appLanguage: user.app_language,
-        theme: user.theme || user.profile?.theme || null,
-        dashboardOrder: user.profile?.dashboardOrder || [], 
-        fuelLogs: Array.isArray(user.profile?.fuelLogs) ? user.profile.fuelLogs : null,
-        selectedVehicle: user.profile?.selectedVehicle || null,
+        cdiRate: user?.cdi_rate ?? 11.25,
+        appLanguage: user?.app_language,
+        theme: user?.theme || user?.profile?.theme || null,
+        dashboardOrder: user?.profile?.dashboardOrder || [],
+        fuelLogs: Array.isArray(user?.profile?.fuelLogs) ? user.profile.fuelLogs : null,
+        selectedVehicle: user?.profile?.selectedVehicle || null,
+    };
+};
+
+export const loadUserData = async (email: string) => {
+  try {
+    const userId = await getAuthUserId();
+    const [userRes, txRes, accRes, monRes, invRes, ltRes, notRes] = await Promise.all([
+      supabase.from('users').select(USER_COLUMNS).eq('email', email.toLowerCase().trim()).single(),
+      supabase.from('transactions').select(TRANSACTION_COLUMNS).eq('user_id', userId).order('created_at', { ascending: false }),
+      supabase.from('accounts').select(ACCOUNT_COLUMNS).eq('user_id', userId),
+      supabase.from('months').select(MONTH_COLUMNS).eq('user_id', userId),
+      supabase.from('investments').select(INVESTMENT_COLUMNS).eq('user_id', userId),
+      supabase.from('long_term').select(LONG_TERM_COLUMNS).eq('user_id', userId),
+      supabase.from('notifications').select(NOTIFICATION_COLUMNS).eq('user_id', userId).order('created_at', { ascending: false }).limit(NOTIFICATIONS_LIMIT)
+    ]);
+
+    return {
+        ...parseUserRow(userRes.data || {}),
         transactions: toCamelCase(txRes.data || []),
         accounts: toCamelCase(accRes.data || []),
         months: toCamelCase(monRes.data || []),
@@ -236,6 +253,40 @@ export const loadUserData = async (email: string) => {
   } catch (error) {
     console.error("Load Error:", error);
     return null;
+  }
+};
+
+// Só a linha de users (fallback quando um payload Realtime de profile vem parcial).
+export const loadUserProfile = async (email: string) => {
+  try {
+    const { data, error } = await supabase
+      .from('users')
+      .select(USER_COLUMNS)
+      .eq('email', email.toLowerCase().trim())
+      .single();
+    if (error || !data) return null;
+    return parseUserRow(data);
+  } catch (error) {
+    console.error("Load Profile Error:", error);
+    return null;
+  }
+};
+
+// Desenho do bloco de notas de um mês específico (fora do load principal).
+// Retorna undefined em erro (desconhecido) vs null (mês sem desenho).
+export const loadMonthNotepad = async (monthId: string): Promise<string | null | undefined> => {
+  try {
+    const userId = await getAuthUserId();
+    const { data, error } = await supabase
+      .from('months')
+      .select('notepad_drawing')
+      .eq('user_id', userId)
+      .eq('id', monthId)
+      .maybeSingle();
+    if (error) return undefined;
+    return data?.notepad_drawing ?? null;
+  } catch {
+    return undefined;
   }
 };
 
@@ -327,63 +378,102 @@ export const saveCollection = async (email: string, collection: string, data: an
   } catch (error) { return false; }
 };
 
-let saveUserFieldQueue: Promise<any> = Promise.resolve();
+// Fila serial com coalescência latest-wins por campo: se já existe um save
+// pendente do mesmo campo, o payload é substituído em vez de enfileirar outro
+// SELECT+UPDATE. A ordem entre campos diferentes é preservada.
+interface PendingSaveOp {
+  key: string;
+  email: string;
+  field: string;
+  data: any;
+  resolvers: Array<(ok: boolean) => void>;
+}
+const pendingSaveOps: PendingSaveOp[] = [];
+let saveQueueRunning = false;
 
-export const saveUserField = (email: string, field: string, data: any): Promise<boolean> => {
-  const nextOp = saveUserFieldQueue.then(async () => {
-    try {
-      let payload: any = {};
-      const emailNorm = email.toLowerCase().trim();
+const executeSaveUserField = async (email: string, field: string, data: any): Promise<boolean> => {
+  try {
+    let payload: any = {};
+    const emailNorm = email.toLowerCase().trim();
 
-      // 'theme', 'dashboardOrder', 'fuelLogs' e 'selectedVehicle' são armazenados dentro do JSONB users.profile
-      const profileFields = ['dashboardOrder', 'profile', 'fuelLogs', 'theme', 'selectedVehicle'];
+    // 'theme', 'dashboardOrder', 'fuelLogs', 'selectedVehicle' e 'fcmToken' são armazenados dentro do JSONB users.profile
+    const profileFields = ['dashboardOrder', 'profile', 'fuelLogs', 'theme', 'selectedVehicle', 'fcmToken'];
 
-      if (profileFields.includes(field)) {
-        const { data: user } = await supabase.from('users').select('profile').eq('email', emailNorm).maybeSingle();
-        const currentProfile = user?.profile || {};
+    if (profileFields.includes(field)) {
+      const { data: user } = await supabase.from('users').select('profile').eq('email', emailNorm).maybeSingle();
+      const currentProfile = user?.profile || {};
 
-        if (field === 'profile') {
-          const {
-            fuelLogs: _fl,
-            selectedVehicle: _sv,
-            dashboardOrder: _do,
-            theme: _th,
-            pushSubscription: _ps,
-            ...cleanProfileData
-          } = data || {};
-          payload = { profile: { ...currentProfile, ...cleanProfileData } };
-        } else {
-          payload = { profile: { ...currentProfile, [field]: data } };
-        }
+      if (field === 'profile') {
+        const {
+          fuelLogs: _fl,
+          selectedVehicle: _sv,
+          dashboardOrder: _do,
+          theme: _th,
+          pushSubscription: _ps,
+          fcmToken: _fcm,
+          ...cleanProfileData
+        } = data || {};
+        payload = { profile: { ...currentProfile, ...cleanProfileData } };
       } else {
-        // Apenas colunas reais existentes em public.users
-        const map: any = {
-          cdiRate: 'cdi_rate',
-          appLanguage: 'app_language',
-          pushSubscription: 'push_subscription'
-        };
-        payload = { [map[field] || field.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)]: data };
+        payload = { profile: { ...currentProfile, [field]: data } };
       }
+    } else {
+      // Apenas colunas reais existentes em public.users
+      const map: any = {
+        cdiRate: 'cdi_rate',
+        appLanguage: 'app_language',
+        pushSubscription: 'push_subscription'
+      };
+      payload = { [map[field] || field.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)]: data };
+    }
 
-      const { error } = await supabase.from('users').update(payload).eq('email', emailNorm);
+    const { error } = await supabase.from('users').update(payload).eq('email', emailNorm);
 
-      if (error) {
-        console.error(`[Supabase Error] Update failed for field '${field}' on user '${email}':`, error);
-        return false;
-      }
-
-      return true;
-    } catch (error) {
-      console.error(`[JS Error] Exception in saveUserField for field '${field}':`, error);
+    if (error) {
+      console.error(`[Supabase Error] Update failed for field '${field}' on user '${email}':`, error);
       return false;
     }
-  });
 
-  saveUserFieldQueue = nextOp.catch(() => false);
-  return nextOp;
+    return true;
+  } catch (error) {
+    console.error(`[JS Error] Exception in saveUserField for field '${field}':`, error);
+    return false;
+  }
 };
 
-export const subscribeToUserChanges = (email: string, onUpdate: () => void) => {
+const pumpSaveQueue = async () => {
+  if (saveQueueRunning) return;
+  saveQueueRunning = true;
+  while (pendingSaveOps.length > 0) {
+    const op = pendingSaveOps.shift()!;
+    const ok = await executeSaveUserField(op.email, op.field, op.data);
+    op.resolvers.forEach(resolve => resolve(ok));
+  }
+  saveQueueRunning = false;
+};
+
+export const saveUserField = (email: string, field: string, data: any): Promise<boolean> => {
+  return new Promise<boolean>((resolve) => {
+    const key = `${email.toLowerCase().trim()}:${field}`;
+    const existing = pendingSaveOps.find(op => op.key === key);
+    if (existing) {
+      existing.data = data;
+      existing.resolvers.push(resolve);
+    } else {
+      pendingSaveOps.push({ key, email, field, data, resolvers: [resolve] });
+    }
+    pumpSaveQueue();
+  });
+};
+
+export interface RealtimeChange {
+  table: string;
+  eventType: 'INSERT' | 'UPDATE' | 'DELETE';
+  new: any;
+  old: any;
+}
+
+export const subscribeToUserChanges = (email: string, onUpdate: (change: RealtimeChange) => void) => {
   const sanitizedEmail = email.toLowerCase().trim().replace(/[^a-zA-Z0-9]/g, '-');
   const channel = supabase.channel(`db-changes-${sanitizedEmail}`);
   
@@ -393,9 +483,9 @@ export const subscribeToUserChanges = (email: string, onUpdate: () => void) => {
     // Inscrever apenas em linhas que pertencem a este usuário específico
     userTables.forEach(table => {
       channel.on(
-        'postgres_changes', 
-        { event: '*', schema: 'public', table, filter: `user_id=eq.${userId}` }, 
-        () => onUpdate()
+        'postgres_changes',
+        { event: '*', schema: 'public', table, filter: `user_id=eq.${userId}` },
+        (payload: any) => onUpdate({ table, eventType: payload.eventType, new: payload.new, old: payload.old })
       );
     });
     
@@ -403,7 +493,7 @@ export const subscribeToUserChanges = (email: string, onUpdate: () => void) => {
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'users', filter: `email=eq.${email.toLowerCase().trim()}` },
-      () => onUpdate()
+      (payload: any) => onUpdate({ table: 'users', eventType: payload.eventType, new: payload.new, old: payload.old })
     );
     
     channel.subscribe();

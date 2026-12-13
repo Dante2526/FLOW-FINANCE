@@ -24,6 +24,12 @@ const config: CapacitorConfig = {
       splashFullScreen: true,
       splashImmersive: true
     },
+    PushNotifications: {
+      // Sem 'alert'/'banner': em foreground quem mostra é a lista interna
+      // do app (evita duplicar). Com app fechado, o Android exibe na
+      // status bar pelo canal flow_finance_alerts normalmente.
+      presentationOptions: ['badge', 'sound']
+    },
     StatusBar: {
       style: 'DARK',
       backgroundColor: '#0a0a0b',

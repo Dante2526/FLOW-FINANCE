@@ -8,7 +8,8 @@ interface Props {
    isOpen: boolean;
    onClose: () => void;
    initialContent: string;
-   initialDrawing: string | null;
+   // undefined = desenho ainda não carregado (busca preguiçosa); null = sem desenho
+   initialDrawing: string | null | undefined;
    onSave: (content: string, drawing: string | null) => void;
    appLanguage: AppLanguage;
 }
@@ -48,30 +49,62 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
 
    // Drawing States
    const [isDrawing, setIsDrawing] = useState(false);
-   const [canvasData, setCanvasData] = useState<string | null>(initialDrawing);
+   const [canvasData, setCanvasData] = useState<string | null>(initialDrawing ?? null);
 
    // Buffer to preserve drawing during height expansion
    const savedImageDataRef = useRef<ImageData | null>(null);
+
+   // Performance: só re-encoda/salva o desenho se ele mudou desde a abertura;
+   // ajuste de altura com debounce (sem reflow a cada tecla).
+   const drawingDirtyRef = useRef(false);
+   const drawingClearedRef = useRef(false);
+   const hasDrawingRef = useRef(false);
+   const lastDrawnDataRef = useRef<string | null>(null);
+   const needsRestoreRef = useRef(false);
+   const initializedRef = useRef(false);
+   const totalHeightRef = useRef(600);
+   const containerWidthRef = useRef(0);
+   const adjustTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
    const t = TRANSLATIONS[appLanguage].notepad;
 
    // --- INITIALIZATION ---
    useEffect(() => {
-      if (isOpen) {
-         setContent(initialContent);
-         setCanvasData(initialDrawing);
-         setActiveTool('cursor');
-         setShowClearConfirm(false);
-
-         // Measure width immediately based on the constrained wrapper, not the scroll container
-         if (contentWrapperRef.current) {
-            setContainerWidth(contentWrapperRef.current.clientWidth);
-         }
-
-         // Reset height calculation on open with a slight delay for layout
-         setTimeout(adjustHeight, 50);
+      if (!isOpen) {
+         initializedRef.current = false;
+         return;
       }
-   }, [isOpen, initialContent, initialDrawing]);
+      if (initializedRef.current) return;
+      initializedRef.current = true;
+      drawingDirtyRef.current = false;
+      drawingClearedRef.current = false;
+      hasDrawingRef.current = !!initialDrawing;
+      lastDrawnDataRef.current = null;
+      needsRestoreRef.current = false;
+      setContent(initialContent);
+      setCanvasData(initialDrawing ?? null);
+      setActiveTool('cursor');
+      setShowClearConfirm(false);
+
+      // Measure width immediately based on the constrained wrapper, not the scroll container
+      if (contentWrapperRef.current) {
+         containerWidthRef.current = contentWrapperRef.current.clientWidth;
+         setContainerWidth(contentWrapperRef.current.clientWidth);
+      }
+
+      // Reset height calculation on open with a slight delay for layout
+      setTimeout(adjustHeight, 50);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [isOpen]);
+
+   // Desenho carregado tardiamente (busca preguiçosa do mês ativo): aplica sem
+   // tocar no texto e só se o usuário ainda não desenhou nada.
+   useEffect(() => {
+      if (isOpen && initialDrawing && initialDrawing !== canvasData && !drawingDirtyRef.current) {
+         hasDrawingRef.current = true;
+         setCanvasData(initialDrawing ?? null);
+      }
+   }, [isOpen, initialDrawing, canvasData]);
 
    // --- HEIGHT ADJUSTMENT LOGIC ---
    const adjustHeight = () => {
@@ -90,9 +123,10 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
       // New height is strictly the content height or minHeight
       const newHeight = Math.max(minHeight, currentScrollHeight);
 
-      if (newHeight !== totalHeight) {
+      if (newHeight !== totalHeightRef.current) {
          // SAVE CANVAS DATA BEFORE RESIZE (Height change clears canvas)
-         if (canvasRef.current) {
+         // Só copia os pixels se realmente há desenho no canvas.
+         if (canvasRef.current && hasDrawingRef.current) {
             const ctx = canvasRef.current.getContext('2d');
             if (ctx && canvasRef.current.width > 0 && canvasRef.current.height > 0) {
                try {
@@ -102,6 +136,7 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
                }
             }
          }
+         totalHeightRef.current = newHeight;
          setTotalHeight(newHeight);
       }
    };
@@ -117,9 +152,17 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
       }
    }, [totalHeight]);
 
-   // Adjust height whenever content changes
+   // Adjust height whenever content changes (debounce: sem reflow a cada tecla)
    useEffect(() => {
-      adjustHeight();
+      if (adjustTimerRef.current) clearTimeout(adjustTimerRef.current);
+      adjustTimerRef.current = setTimeout(() => {
+         adjustTimerRef.current = null;
+         requestAnimationFrame(adjustHeight);
+      }, 120);
+      return () => {
+         if (adjustTimerRef.current) clearTimeout(adjustTimerRef.current);
+      };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
    }, [content]);
 
    // --- WINDOW RESIZE OBSERVER ---
@@ -130,8 +173,15 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
 
       const resizeObserver = new ResizeObserver((entries) => {
          for (const entry of entries) {
-            if (entry.contentRect.width > 0) {
-               setContainerWidth(entry.contentRect.width);
+            const width = entry.contentRect.width;
+            if (width > 0 && width !== containerWidthRef.current) {
+               // Mudança de largura limpa o canvas: preserva o desenho atual antes.
+               if (drawingDirtyRef.current && hasDrawingRef.current && canvasRef.current && canvasRef.current.width > 0) {
+                  needsRestoreRef.current = true;
+                  setCanvasData(canvasRef.current.toDataURL());
+               }
+               containerWidthRef.current = width;
+               setContainerWidth(width);
                // Trigger height check in case width change affected text wrap
                adjustHeight();
             }
@@ -144,9 +194,11 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
 
    // --- IMAGE RESTORATION ON LOAD/WIDTH CHANGE ---
    useEffect(() => {
-      // This runs when the modal opens or width changes.
-      // We reload the saved "canvasData" (base64) string.
-      if (isOpen && containerWidth > 0 && canvasRef.current && canvasData) {
+      // Restaura o desenho salvo na abertura, quando ele chega tardiamente ou
+      // após resize de largura — nunca por cima de traços novos do usuário.
+      if (isOpen && containerWidth > 0 && canvasRef.current && canvasData
+         && canvasData !== lastDrawnDataRef.current
+         && (!drawingDirtyRef.current || needsRestoreRef.current)) {
          const ctx = canvasRef.current.getContext('2d');
          const img = new Image();
          img.src = canvasData;
@@ -155,10 +207,12 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
                // IMPORTANT: Draw 1:1 at (0,0). Do NOT stretch to fit width/height.
                // This ensures circles stay circles and alignment relative to top-left is preserved.
                ctx.drawImage(img, 0, 0);
+               lastDrawnDataRef.current = canvasData;
+               needsRestoreRef.current = false;
             }
          };
       }
-   }, [containerWidth, isOpen]); // Don't depend on canvasData to avoid overwrite loops while drawing
+   }, [containerWidth, isOpen, canvasData]);
 
    // Visual Viewport Fix for Mobile Keyboards
    useEffect(() => {
@@ -181,9 +235,11 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
    if (!isOpen) return null;
 
    const saveCanvas = () => {
+      // Sem alteração de desenho: mantém o anterior (inclusive null), sem re-encodar.
+      if (drawingClearedRef.current) return null;
+      if (!drawingDirtyRef.current) return initialDrawing ?? canvasData;
       if (canvasRef.current) {
-         const dataUrl = canvasRef.current.toDataURL('image/png');
-         return dataUrl;
+         return canvasRef.current.toDataURL('image/png');
       }
       return canvasData;
    };
@@ -195,6 +251,10 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
    };
 
    const handleClear = () => {
+      drawingDirtyRef.current = true;
+      drawingClearedRef.current = true;
+      hasDrawingRef.current = false;
+      lastDrawnDataRef.current = null;
       setContent('');
       const canvas = canvasRef.current;
       if (canvas) {
@@ -208,6 +268,7 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
       setShowClearConfirm(false);
 
       if (scrollContainerRef.current) {
+         totalHeightRef.current = scrollContainerRef.current.clientHeight;
          setTotalHeight(scrollContainerRef.current.clientHeight);
       }
    };
@@ -238,6 +299,9 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
       if (!ctx) return;
 
       setIsDrawing(true);
+      drawingDirtyRef.current = true;
+      drawingClearedRef.current = false;
+      hasDrawingRef.current = true;
       const { x, y } = getCoordinates(e);
 
       ctx.beginPath();
@@ -264,11 +328,10 @@ const NotepadModal: React.FC<Props> = ({ isOpen, onClose, initialContent, initia
    };
 
    const stopDrawing = () => {
+      // Sem toDataURL a cada traço: o encode acontece só ao fechar (se mudou)
+      // ou antes de um resize de largura que limparia o canvas.
       if (isDrawing) {
          setIsDrawing(false);
-         if (canvasRef.current) {
-            setCanvasData(canvasRef.current.toDataURL());
-         }
       }
    };
 

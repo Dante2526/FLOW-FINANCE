@@ -5,22 +5,9 @@ import ContactsRow from './components/ContactsRow';
 import TransactionSummary from './components/TransactionSummary';
 import TransactionList from './components/TransactionList';
 import BottomNav from './components/BottomNav';
-import AddTransactionModal from './components/AddTransactionModal';
-import AddAccountModal from './components/AddAccountModal';
-import CalculatorModal from './components/CalculatorModal';
-import EditProfileModal from './components/EditProfileModal';
-import NotepadModal from './components/NotepadModal';
-import { CalendarModal } from './components/CalendarModal';
-import NotificationModal from './components/NotificationModal';
-import SettingsView, { AVAILABLE_THEMES } from './components/SettingsView';
-import LongTermView from './components/LongTermView';
-import InvestmentsView from './components/InvestmentsView';
-import MotorcycleView from './components/MotorcycleView';
-import LoginScreen, { FlowLogo } from './components/LoginScreen';
-import ProModal from './components/ProModal';
-import DonationModal from './components/DonationModal';
-import Tutorial from './components/Tutorial';
-import { TutorialStep } from './components/Tutorial';
+import { AVAILABLE_THEMES } from './components/themes';
+import { FlowLogo } from './components/FlowLogo';
+import type { TutorialStep } from './components/Tutorial';
 import { Contact, Transaction, Account, CardTheme, MonthSummary, UserProfile, AppTheme, AppView, LongTermTransaction, Investment, AppNotification, AppLanguage, FuelLog } from './types';
 import { loadData, saveData, STORAGE_KEYS } from './services/storage';
 import { TRANSLATIONS, getBrowserLanguage, getLocale } from './i18n';
@@ -28,10 +15,28 @@ import { IconBell, JeittoLogo } from './components/Icons';
 import { Crown, Languages, ExternalLink, Zap, Heart, Copy, Check, ChevronRight, HelpCircle, CalendarClock, X, Plus, Landmark, Bell } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 
-import { loginUser, registerUser, deleteUser, loadUserData, saveCollection, saveUserField, subscribeToUserChanges, supabase, upsertItem, upsertBatch, deleteItem, hardDeleteMonth } from './services/supabase';
+import { loginUser, registerUser, deleteUser, loadUserData, loadUserProfile, loadMonthNotepad, parseUserRow, toCamelCase, saveCollection, saveUserField, subscribeToUserChanges, supabase, upsertItem, upsertBatch, deleteItem, hardDeleteMonth } from './services/supabase';
+import type { RealtimeChange } from './services/supabase';
 import { applyYieldToAll } from './services/investmentYield';
+import { initNativePush, teardownNativePush, OPEN_NOTIFICATIONS_EVENT } from './services/pushNotifications';
 
+// Code-splitting: views, modais e login só são baixados/parseados quando usados.
 const AnalyticsModal = React.lazy(() => import('./components/AnalyticsModal'));
+const AddTransactionModal = React.lazy(() => import('./components/AddTransactionModal'));
+const AddAccountModal = React.lazy(() => import('./components/AddAccountModal'));
+const CalculatorModal = React.lazy(() => import('./components/CalculatorModal'));
+const EditProfileModal = React.lazy(() => import('./components/EditProfileModal'));
+const NotepadModal = React.lazy(() => import('./components/NotepadModal'));
+const CalendarModal = React.lazy(() => import('./components/CalendarModal').then(m => ({ default: m.CalendarModal })));
+const NotificationModal = React.lazy(() => import('./components/NotificationModal'));
+const SettingsView = React.lazy(() => import('./components/SettingsView'));
+const LongTermView = React.lazy(() => import('./components/LongTermView'));
+const InvestmentsView = React.lazy(() => import('./components/InvestmentsView'));
+const MotorcycleView = React.lazy(() => import('./components/MotorcycleView'));
+const LoginScreen = React.lazy(() => import('./components/LoginScreen'));
+const ProModal = React.lazy(() => import('./components/ProModal'));
+const DonationModal = React.lazy(() => import('./components/DonationModal'));
+const Tutorial = React.lazy(() => import('./components/Tutorial'));
 
 // INTERNAL DB KEYS (ALWAYS PT-BR for consistency)
 const MONTH_NAMES = ['JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO', 'JULHO', 'AGOSTO', 'SETEMBRO', 'OUTUBRO', 'NOVEMBRO', 'DEZEMBRO'];
@@ -114,6 +119,48 @@ const sortMonths = (list: MonthSummary[]) => [...list].sort((a, b) => {
   return idxA - idxB;
 });
 
+// --- Structural sharing: reusar objetos anteriores quando shallow-iguais,
+// pra o React.memo das listas/cards funcionar após um sync. ---
+const shallowEqualItem = (a: any, b: any): boolean => {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every(key => {
+    const va = a[key];
+    const vb = b[key];
+    if (Object.is(va, vb)) return true;
+    if (va && vb && typeof va === 'object' && typeof vb === 'object') {
+      return JSON.stringify(va) === JSON.stringify(vb);
+    }
+    return false;
+  });
+};
+
+const mergeCollection = <T extends { id: string }>(prev: T[], next: T[]): T[] => {
+  if (!prev || prev.length === 0) return next;
+  const prevById = new Map(prev.map(item => [item.id, item]));
+  const merged = next.map(item => {
+    const old = prevById.get(item.id);
+    return old && shallowEqualItem(old, item) ? old : item;
+  });
+  if (merged.length === prev.length && merged.every((item, i) => item === prev[i])) return prev;
+  return merged;
+};
+
+const upsertById = <T extends { id: string }>(prev: T[], item: T, prepend = false): T[] => {
+  const idx = prev.findIndex(p => p.id === item.id);
+  if (idx === -1) return prepend ? [item, ...prev] : [...prev, item];
+  if (shallowEqualItem(prev[idx], item)) return prev;
+  const copy = [...prev];
+  copy[idx] = item;
+  return copy;
+};
+
+const removeById = <T extends { id: string }>(prev: T[], id: string): T[] =>
+  prev.some(p => p.id === id) ? prev.filter(p => p.id !== id) : prev;
+
 const SplashScreen = () => {
   const lang = loadData(STORAGE_KEYS.APP_LANGUAGE, getBrowserLanguage());
   const tCommon = (TRANSLATIONS[lang] || TRANSLATIONS['pt']).common;
@@ -176,6 +223,9 @@ const App: React.FC = () => {
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
   const [autoCreatedMonthName, setAutoCreatedMonthName] = useState<string | null>(null);
+  // Desenhos do bloco de notas buscados preguiçosamente por mês (fora do load principal).
+  // undefined = ainda não buscado/desconhecido; null = mês sem desenho.
+  const [notepadDrawings, setNotepadDrawings] = useState<Record<string, string | null>>({});
 
   // Persistent dismissed notifications
   const [dismissedNotifIds, setDismissedNotifIds] = useState<string[]>(() => {
@@ -188,12 +238,13 @@ const App: React.FC = () => {
   });
 
   const dragItem = useRef<string | null>(null);
+  const dragOrderDirtyRef = useRef<boolean>(false);
   const mainScrollRef = useRef<HTMLDivElement>(null);
   const lastActionTimeRef = useRef<number>(0);
   const hasAutoCheckedMonthRef = useRef<boolean>(false);
   const syncDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSyncingRef = useRef<boolean>(false);
-  const lastFocusSyncTimeRef = useRef<number>(0);
+  const lastSyncTimeRef = useRef<number>(0);
 
   // Robust translation retrieval with fallback
   const t = TRANSLATIONS[appLanguage] || TRANSLATIONS['pt'];
@@ -205,22 +256,128 @@ const App: React.FC = () => {
     { id: '3', name: t.analytics?.title || 'Analytics', imageUrl: '' }
   ], [t]);
 
-  // Memoized months with updated total/count to avoid double-renders from state-synced useEffect
+  // Totais por mês em uma passada só (Map), preservando a identidade do objeto
+  // quando total/count não mudaram — é o que permite o memo do MonthCard funcionar.
+  const [enrichedCache] = useState<Map<string, { source: MonthSummary; total: number; count: number; result: MonthSummary }>>(() => new Map());
   const enrichedMonths = useMemo(() => {
-    return months.map(m => {
+    const totals = new Map<string, { total: number; count: number }>();
+    for (const t of transactions) {
+      const name = (t.month || getMonthFromDateStr(t.date) || "").toUpperCase().trim();
+      // Data legada sem ano casa com qualquer ano do mesmo mês (comportamento original
+      // do fallback getYearFromDateStr(t.date, mYear)); '*' marca esse curinga.
+      const year = t.year || (ISO_DATE_REGEX.test(t.date || '') || (t.date || '').toLowerCase().includes('hoje')
+        ? getYearFromDateStr(t.date)
+        : '*');
+      const key = `${name}|${year}`;
+      const entry = totals.get(key);
+      if (entry) { entry.total += t.amount; entry.count += 1; }
+      else totals.set(key, { total: t.amount, count: 1 });
+    }
+    const prevCache = new Map(enrichedCache);
+    const result = months.map((m: MonthSummary) => {
       const mName = (m.month || "").toUpperCase().trim();
       const mYear = m.year || "";
-      const mTx = transactions.filter(t =>
-        (t.month || getMonthFromDateStr(t.date) || "").toUpperCase().trim() === mName &&
-        (t.year || getYearFromDateStr(t.date, mYear)) === mYear
-      );
-      const total = roundMoney(mTx.reduce((s, t) => s + t.amount, 0)), count = mTx.length;
-      return { ...m, total, count };
+      const exact = totals.get(`${mName}|${mYear}`);
+      const wildcard = totals.get(`${mName}|*`);
+      const total = roundMoney((exact?.total || 0) + (wildcard?.total || 0));
+      const count = (exact?.count || 0) + (wildcard?.count || 0);
+      const cached = prevCache.get(m.id);
+      if (cached && cached.source === m && cached.total === total && cached.count === count) {
+        enrichedCache.set(m.id, cached);
+        return cached.result;
+      }
+      const enriched = { ...m, total, count };
+      enrichedCache.set(m.id, { source: m, total, count, result: enriched });
+      return enriched;
     });
-  }, [months, transactions]);
+    const currentIds = new Set(months.map((m: MonthSummary) => m.id));
+    for (const key of enrichedCache.keys()) {
+      if (!currentIds.has(key)) enrichedCache.delete(key);
+    }
+    return result;
+  }, [months, transactions, enrichedCache]);
 
   const currentStateRef = useRef({ transactions, accounts, investments, longTermTransactions, fuelLogs, notifications, userProfile, appTheme, months, cdiRate, dashboardOrder, appLanguage, currentView, currentUserEmail, activeMonthId, editingAccount, editingTransaction });
   useEffect(() => { currentStateRef.current = { transactions, accounts, investments, longTermTransactions, fuelLogs, notifications, userProfile, appTheme, months, cdiRate, dashboardOrder, appLanguage, currentView, currentUserEmail, activeMonthId, editingAccount, editingTransaction }; });
+
+  // Parte "users" dos dados (profile, tema, ordem, fuelLogs...), com structural
+  // sharing pra não re-renderizar o que não mudou.
+  const applyUserData = useCallback((data: any) => {
+    if (data.profile) {
+      setUserProfile((prev: UserProfile) => shallowEqualItem(prev, data.profile) ? prev : data.profile);
+    }
+    if (data.theme) {
+      setAppTheme((prev: AppTheme) => shallowEqualItem(prev, data.theme) ? prev : data.theme);
+      saveData(STORAGE_KEYS.APP_THEME, data.theme);
+    }
+    if (data.cdiRate !== undefined) setCdiRate(data.cdiRate);
+    if (data.dashboardOrder) {
+      setDashboardOrder((prev: string[]) =>
+        prev.length === data.dashboardOrder.length && prev.every((id: string, i: number) => id === data.dashboardOrder[i])
+          ? prev
+          : data.dashboardOrder
+      );
+    }
+    if (Array.isArray(data.fuelLogs)) {
+      const mergedFuelLogs = mergeCollection(currentStateRef.current.fuelLogs, data.fuelLogs);
+      if (mergedFuelLogs !== currentStateRef.current.fuelLogs) {
+        setFuelLogs(mergedFuelLogs);
+        saveData(STORAGE_KEYS.FUEL_LOGS, mergedFuelLogs);
+      }
+    }
+    if (typeof data.selectedVehicle === 'string' && data.selectedVehicle) {
+      if (loadData<string | null>(STORAGE_KEYS.SELECTED_VEHICLE, null) !== data.selectedVehicle) {
+        saveData(STORAGE_KEYS.SELECTED_VEHICLE, data.selectedVehicle);
+        saveData('flow_vehicle_picker_confirmed', true);
+        window.dispatchEvent(new CustomEvent('flow-vehicle-synced', { detail: data.selectedVehicle }));
+      }
+    }
+    if (data.appLanguage && ['pt', 'en', 'es'].includes(data.appLanguage)) {
+      setAppLanguage(data.appLanguage);
+      saveData(STORAGE_KEYS.APP_LANGUAGE, data.appLanguage);
+    }
+  }, []);
+
+  const applyData = useCallback((data: any) => {
+    applyUserData(data);
+    if (data.transactions) setTransactions((prev: Transaction[]) => mergeCollection(prev, data.transactions));
+    if (data.accounts) setAccounts((prev: Account[]) => mergeCollection(prev, data.accounts));
+    if (data.investments) {
+      // Apply pending yield to investments on load
+      const rate = data.cdiRate !== undefined ? data.cdiRate : currentStateRef.current.cdiRate;
+      const { investments: yieldedInvestments, hasChanges } = applyYieldToAll(data.investments, rate);
+      setInvestments((prev: Investment[]) => mergeCollection(prev, yieldedInvestments));
+      // Persist updated amounts to Supabase if yield was applied
+      if (hasChanges) {
+        const email = currentStateRef.current.currentUserEmail;
+        if (email) {
+          Promise.all(yieldedInvestments
+            .filter((inv: any, i: number) => inv !== data.investments[i])
+            .map((inv: any) => upsertItem(email, 'investments', inv))
+          ).then(() => { lastActionTimeRef.current = Date.now(); });
+        }
+      }
+    }
+    if (data.longTerm) setLongTermTransactions((prev: LongTermTransaction[]) => mergeCollection(prev, data.longTerm));
+    if (data.notifications) {
+      const dedupedMap = new Map<string, AppNotification>();
+      (data.notifications as AppNotification[]).forEach(n => {
+        if (!dedupedMap.has(n.id)) {
+          dedupedMap.set(n.id, n);
+        }
+      });
+      const deduped = Array.from(dedupedMap.values());
+      setNotifications((prev: AppNotification[]) => mergeCollection(prev, deduped));
+    }
+    if (data.months && data.months.length > 0) {
+      const sorted = sortMonths(data.months);
+      setMonths((prev: MonthSummary[]) => mergeCollection(prev, sorted));
+      setActiveMonthId((prev: string) => {
+        if (prev === SYSTEM_INITIAL_MONTH.id || !sorted.find(m => m.id === prev)) return sorted[sorted.length - 1].id;
+        return prev;
+      });
+    }
+  }, [applyUserData]);
 
   // Handle Android hardware/gesture Back Button for global modals and bottom-nav tabs
   useEffect(() => {
@@ -313,7 +470,7 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!currentUserEmail || !isSessionReady) return;
     setIsLoadingData(true);
-    loadUserData(currentUserEmail).then(data => { if (data) applyData(data); }).finally(() => setIsLoadingData(false));
+    loadUserData(currentUserEmail).then(data => { if (data) { applyData(data); lastSyncTimeRef.current = Date.now(); } }).finally(() => setIsLoadingData(false));
   }, [currentUserEmail, isSessionReady]);
 
   useEffect(() => {
@@ -335,6 +492,7 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!currentUserEmail || !isSessionReady) return;
 
+    // Sync completo (rede de segurança): usado só no foco após tempo relevante.
     const executeSync = () => {
       const syncStartTime = Date.now();
       // Block sync if a user action happened recently to prevent race conditions.
@@ -357,6 +515,7 @@ const App: React.FC = () => {
               return;
             }
             applyData(data);
+            lastSyncTimeRef.current = Date.now();
           }
         })
         .catch(err => {
@@ -367,27 +526,106 @@ const App: React.FC = () => {
         });
     };
 
-    // Debounce de 800ms para eventos Realtime (consolida rajadas de alterações)
-    const handleRealtimeUpdate = () => {
-      if (syncDebounceTimerRef.current) {
-        clearTimeout(syncDebounceTimerRef.current);
-      }
-      syncDebounceTimerRef.current = setTimeout(() => {
-        syncDebounceTimerRef.current = null;
-        executeSync();
-      }, 800);
-    };
+    // Realtime incremental: aplica só a linha afetada de cada evento, sem
+    // recarregar as 7 tabelas. Eventos são enfileirados (debounce de 800ms
+    // consolida rajadas) e respeitam o guard de ação recente: se o usuário
+    // acabou de agir, a fila espera o guard expirar em vez de ser descartada.
+    const changeQueue: RealtimeChange[] = [];
 
-    // Throttle de 60s para o evento focus da janela (evita recargas ao trocar de aba)
-    const handleWindowFocus = () => {
-      const now = Date.now();
-      const FOCUS_COOLDOWN_MS = 60 * 1000;
-
-      if (now - lastFocusSyncTimeRef.current < FOCUS_COOLDOWN_MS) {
+    const applyRealtimeChange = (change: RealtimeChange) => {
+      const { table, eventType } = change;
+      if (table === 'users') {
+        if (eventType === 'DELETE') return;
+        if (change.new && 'profile' in change.new) {
+          applyUserData(parseUserRow(change.new));
+        } else {
+          // Payload parcial/incompleto: recarrega só a linha de users.
+          const syncStartTime = Date.now();
+          loadUserProfile(currentUserEmail).then(data => {
+            if (data && lastActionTimeRef.current <= syncStartTime) applyUserData(data);
+          });
+        }
         return;
       }
 
-      lastFocusSyncTimeRef.current = now;
+      const rowId = (eventType === 'DELETE' ? change.old?.id : change.new?.id) as string | undefined;
+      if (!rowId) return;
+      const item = eventType === 'DELETE' ? null : toCamelCase(change.new);
+
+      switch (table) {
+        case 'transactions':
+          setTransactions((prev: Transaction[]) => item ? upsertById(prev, item, true) : removeById(prev, rowId));
+          break;
+        case 'accounts':
+          setAccounts((prev: Account[]) => item ? upsertById(prev, item) : removeById(prev, rowId));
+          break;
+        case 'investments':
+          setInvestments((prev: Investment[]) => item ? upsertById(prev, item) : removeById(prev, rowId));
+          break;
+        case 'long_term':
+          setLongTermTransactions((prev: LongTermTransaction[]) => item ? upsertById(prev, item) : removeById(prev, rowId));
+          break;
+        case 'notifications':
+          setNotifications((prev: AppNotification[]) => {
+            if (!item) return removeById(prev, rowId);
+            const next = upsertById(prev, item, true);
+            return next.length > 100 ? next.slice(0, 100) : next;
+          });
+          break;
+        case 'months': {
+          if (!item) {
+            setMonths((prev: MonthSummary[]) => sortMonths(removeById(prev, rowId)));
+            setActiveMonthId((prev: string) => {
+              const remaining = sortMonths(removeById(currentStateRef.current.months, rowId));
+              if (prev === rowId && remaining.length > 0) return remaining[remaining.length - 1].id;
+              return prev;
+            });
+          } else {
+            // Desenho/total/count fora do estado principal de meses (desenho vai pro cache preguiçoso).
+            const { notepadDrawing, total: _total, count: _count, ...monthItem } = item;
+            if (notepadDrawing !== undefined) {
+              setNotepadDrawings((prev: Record<string, string | null>) => prev[rowId] === notepadDrawing ? prev : { ...prev, [rowId]: notepadDrawing });
+            }
+            setMonths((prev: MonthSummary[]) => sortMonths(upsertById(prev, monthItem)));
+          }
+          break;
+        }
+      }
+    };
+
+    const processChangeQueue = () => {
+      syncDebounceTimerRef.current = null;
+      if (changeQueue.length === 0) return;
+      const sinceAction = Date.now() - lastActionTimeRef.current;
+      if (sinceAction < 5000) {
+        // Espera o guard expirar e aplica a fila em ordem (eco das próprias
+        // ações é idempotente via upsert por id; mudanças externas não se perdem).
+        syncDebounceTimerRef.current = setTimeout(processChangeQueue, 5000 - sinceAction + 100);
+        return;
+      }
+      const changes = changeQueue.splice(0, changeQueue.length);
+      changes.forEach(applyRealtimeChange);
+      lastSyncTimeRef.current = Date.now();
+    };
+
+    const handleRealtimeUpdate = (change: RealtimeChange) => {
+      changeQueue.push(change);
+      if (syncDebounceTimerRef.current) {
+        clearTimeout(syncDebounceTimerRef.current);
+      }
+      syncDebounceTimerRef.current = setTimeout(processChangeQueue, 800);
+    };
+
+    // Foco de janela: sync completo só se passou tempo relevante desde o último
+    // sync (Realtime cobre o resto); trocar de aba não recarrega mais o banco.
+    const handleWindowFocus = () => {
+      const now = Date.now();
+      const FOCUS_COOLDOWN_MS = 5 * 60 * 1000;
+
+      if (now - lastSyncTimeRef.current < FOCUS_COOLDOWN_MS) {
+        return;
+      }
+
       executeSync();
     };
 
@@ -402,6 +640,7 @@ const App: React.FC = () => {
       unsubscribe();
       window.removeEventListener('focus', handleWindowFocus);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUserEmail, isSessionReady]);
 
   // SYSTEM: Check for bills due today and generate notifications
@@ -587,63 +826,6 @@ const App: React.FC = () => {
   }, [currentView, isLoadingData, currentUserEmail]);
 
 
-  const applyData = useCallback((data: any) => {
-    if (data.profile) setUserProfile(data.profile);
-    if (data.transactions) setTransactions(data.transactions);
-    if (data.accounts) setAccounts(data.accounts);
-    if (data.investments) {
-      // Apply pending yield to investments on load
-      const rate = data.cdiRate !== undefined ? data.cdiRate : currentStateRef.current.cdiRate;
-      const { investments: yieldedInvestments, hasChanges } = applyYieldToAll(data.investments, rate);
-      setInvestments(yieldedInvestments);
-      // Persist updated amounts to Supabase if yield was applied
-      if (hasChanges) {
-        const email = currentStateRef.current.currentUserEmail;
-        if (email) {
-          Promise.all(yieldedInvestments
-            .filter((inv: any, i: number) => inv !== data.investments[i])
-            .map((inv: any) => upsertItem(email, 'investments', inv))
-          ).then(() => { lastActionTimeRef.current = Date.now(); });
-        }
-      }
-    }
-    if (data.longTerm) setLongTermTransactions(data.longTerm);
-    if (data.notifications) {
-      const dedupedMap = new Map<string, AppNotification>();
-      (data.notifications as AppNotification[]).forEach(n => {
-        if (!dedupedMap.has(n.id)) {
-          dedupedMap.set(n.id, n);
-        }
-      });
-      setNotifications(Array.from(dedupedMap.values()));
-    }
-    if (data.theme) { setAppTheme(data.theme); saveData(STORAGE_KEYS.APP_THEME, data.theme); }
-    if (data.months && data.months.length > 0) {
-      const sorted = sortMonths(data.months);
-      setMonths(sorted);
-      setActiveMonthId(prev => {
-        if (prev === SYSTEM_INITIAL_MONTH.id || !sorted.find(m => m.id === prev)) return sorted[sorted.length - 1].id;
-        return prev;
-      });
-    }
-    if (data.cdiRate !== undefined) setCdiRate(data.cdiRate);
-    if (data.dashboardOrder) setDashboardOrder(data.dashboardOrder);
-    if (Array.isArray(data.fuelLogs)) {
-      setFuelLogs(data.fuelLogs);
-      saveData(STORAGE_KEYS.FUEL_LOGS, data.fuelLogs);
-    }
-    if (typeof data.selectedVehicle === 'string' && data.selectedVehicle) {
-      saveData(STORAGE_KEYS.SELECTED_VEHICLE, data.selectedVehicle);
-      saveData('flow_vehicle_picker_confirmed', true);
-      window.dispatchEvent(new CustomEvent('flow-vehicle-synced', { detail: data.selectedVehicle }));
-    }
-
-    if (data.appLanguage && ['pt', 'en', 'es'].includes(data.appLanguage)) {
-      setAppLanguage(data.appLanguage);
-      saveData(STORAGE_KEYS.APP_LANGUAGE, data.appLanguage);
-    }
-  }, []);
-
   const handleChangeLanguage = useCallback((lang: AppLanguage) => {
     setAppLanguage(lang);
     saveData(STORAGE_KEYS.APP_LANGUAGE, lang);
@@ -657,7 +839,7 @@ const App: React.FC = () => {
   }, []);
 
   const handleToggleAutoCreateMonth = useCallback((val: boolean) => {
-    setUserProfile(prev => ({ ...prev, autoCreateMonth: val }));
+    setUserProfile((prev: UserProfile) => ({ ...prev, autoCreateMonth: val }));
     const email = currentStateRef.current.currentUserEmail;
     if (email) {
       saveUserField(email, 'profile', { ...currentStateRef.current.userProfile, autoCreateMonth: val });
@@ -921,7 +1103,20 @@ const App: React.FC = () => {
   }, []);
 
   const handleContactClick = useCallback((c: Contact) => {
-    if (c.id === '1') setIsNotepadOpen(true);
+    if (c.id === '1') {
+      setIsNotepadOpen(true);
+      // Busca preguiçosa do desenho só do mês ativo (fora do load principal).
+      const monthId = currentStateRef.current.activeMonthId;
+      setNotepadDrawings((prev: Record<string, string | null>) => {
+        if (monthId in prev || monthId === SYSTEM_INITIAL_MONTH.id) return prev;
+        loadMonthNotepad(monthId).then(drawing => {
+          if (drawing !== undefined) {
+            setNotepadDrawings((current: Record<string, string | null>) => monthId in current ? current : { ...current, [monthId]: drawing });
+          }
+        });
+        return prev;
+      });
+    }
     else if (c.id === '2') setIsCalendarOpen(true);
     else if (c.id === '3') {
       if (!currentStateRef.current.userProfile.isPro) setIsProModalOpen(true);
@@ -1012,6 +1207,23 @@ const App: React.FC = () => {
     }
   }, [currentUserEmail]);
 
+  // Push nativo (Android/FCM): ao logar ou restaurar a sessão, renova o
+  // token em silêncio se a permissão já existe, ou pede uma vez se nunca
+  // foi pedida. Na web é no-op (Web Push segue como está).
+  useEffect(() => {
+    if (!currentUserEmail || !isSessionReady) return;
+    initNativePush(currentUserEmail).catch(() => {});
+  }, [currentUserEmail, isSessionReady]);
+
+  // Toque na notificação da status bar abre o modal de notificações.
+  useEffect(() => {
+    const openNotifications = () => {
+      if (currentStateRef.current.currentUserEmail) setIsNotificationOpen(true);
+    };
+    window.addEventListener(OPEN_NOTIFICATIONS_EVENT, openNotifications);
+    return () => window.removeEventListener(OPEN_NOTIFICATIONS_EVENT, openNotifications);
+  }, []);
+
   const handleGoHome = useCallback(() => setCurrentView('home'), []);
   const handleOpenPro = useCallback(() => setIsProModalOpen(true), []);
 
@@ -1032,6 +1244,8 @@ const App: React.FC = () => {
     localStorage.removeItem(STORAGE_KEYS.FUEL_LOGS);
     localStorage.removeItem(STORAGE_KEYS.SELECTED_VEHICLE);
     localStorage.removeItem('flow_vehicle_picker_confirmed');
+    // Limpa o token FCM da conta que sai (antes do signOut, por causa do RLS).
+    await teardownNativePush(currentStateRef.current.currentUserEmail);
     await supabase.auth.signOut();
     setCurrentUserEmail(null);
   }, []);
@@ -1068,15 +1282,27 @@ const App: React.FC = () => {
     setIsProfileModalOpen(false);
     setCurrentView('home');
 
-    // UX: Request permission after UI settles on home screen
-    if ('Notification' in window && Notification.permission === 'default') {
+    // UX: Request permission after UI settles on home screen (só web;
+    // no Android nativo quem pede é o fluxo FCM, sem prompt duplicado)
+    if (!Capacitor.isNativePlatform() && 'Notification' in window && Notification.permission === 'default') {
       Notification.requestPermission();
     }
 
   }, [appLanguage]);
 
-  const handleDragStart = useCallback((id: string) => { dragItem.current = id; }, []);
-  const handleDragEnd = useCallback(() => { dragItem.current = null; }, []);
+  const handleDragStart = useCallback((id: string) => { dragItem.current = id; dragOrderDirtyRef.current = false; }, []);
+  const handleDragEnd = useCallback(() => {
+    dragItem.current = null;
+    // Persiste a ordem uma única vez, no fim do arrasto (não a cada dragEnter).
+    if (dragOrderDirtyRef.current) {
+      dragOrderDirtyRef.current = false;
+      const email = currentStateRef.current.currentUserEmail;
+      if (email) {
+        saveUserField(email, 'dashboardOrder', currentStateRef.current.dashboardOrder);
+        lastActionTimeRef.current = Date.now();
+      }
+    }
+  }, []);
 
   const handleDragEnter = useCallback((tId: string) => {
     if (dragItem.current && dragItem.current !== tId) {
@@ -1098,11 +1324,8 @@ const App: React.FC = () => {
         nO.splice(dI, 1);
         nO.splice(tI, 0, dragItem.current);
         setDashboardOrder(nO);
-        const email = currentStateRef.current.currentUserEmail;
-        if (email) {
-          saveUserField(email, 'dashboardOrder', nO);
-          lastActionTimeRef.current = Date.now();
-        }
+        dragOrderDirtyRef.current = true;
+        lastActionTimeRef.current = Date.now();
       }
     }
   }, []);
@@ -1185,8 +1408,13 @@ const App: React.FC = () => {
 
   const handleSaveNotepad = useCallback((c: string, d: any) => {
     const cur = currentStateRef.current;
+    if (d !== undefined) {
+      setNotepadDrawings((prev: Record<string, string | null>) => prev[cur.activeMonthId] === d ? prev : { ...prev, [cur.activeMonthId]: d });
+    }
     const updatedMonths = cur.months.map(m =>
-      m.id === cur.activeMonthId ? { ...m, notepadContent: c, notepadDrawing: d } : m
+      m.id === cur.activeMonthId
+        ? (d === undefined ? { ...m, notepadContent: c } : { ...m, notepadContent: c, notepadDrawing: d })
+        : m
     );
     setMonths(updatedMonths);
     const email = cur.currentUserEmail;
@@ -1236,7 +1464,7 @@ const App: React.FC = () => {
 
   // LOGIN SCREEN
   if (!currentUserEmail) {
-    return <LoginScreen onLogin={handleLoginSuccess} currentLang={appLanguage} onLanguageChange={handleChangeLanguage} />;
+    return (<Suspense fallback={<SplashScreen />}><LoginScreen onLogin={handleLoginSuccess} currentLang={appLanguage} onLanguageChange={handleChangeLanguage} /></Suspense>);
   }
 
   if (isLoadingData && !userProfile.name) return <SplashScreen />;
@@ -1281,7 +1509,7 @@ const App: React.FC = () => {
           <div className="flex justify-between items-center mb-6 pl-1">
             <div className="flex items-center gap-3 cursor-pointer group" onClick={handleOpenProfile} data-tour-id="profile-header">
               <div className="relative">
-                <div className={`w-12 h-12 rounded-full border-2 overflow-hidden shadow-lg ${userProfile.isPro ? 'border-yellow-500' : 'border-transparent group-hover:border-accent'}`}><img src={userProfile.avatarUrl} alt="Avatar" className="w-full h-full object-cover" /></div>
+                <div className={`w-12 h-12 rounded-full border-2 overflow-hidden shadow-lg ${userProfile.isPro ? 'border-yellow-500' : 'border-transparent group-hover:border-accent'}`}><img src={userProfile.avatarUrl} alt="Avatar" decoding="async" className="w-full h-full object-cover" /></div>
                 {userProfile.isPro && <div className="absolute -bottom-1 -right-1 bg-yellow-500 rounded-full p-0.5 border-2 border-[#0a0a0b]"><Crown className="w-3 h-3 text-black fill-black" /></div>}
               </div>
               <div className="flex flex-col">
@@ -1324,7 +1552,7 @@ const App: React.FC = () => {
               <IconBell count={unreadNotifCount} onClick={handleOpenNotification} data-tour-id="notification-bell" />
             </div>
           </div>
-          {!userProfile.pushSubscription && !Capacitor.isNativePlatform() && (
+          {(Capacitor.isNativePlatform() ? !userProfile.fcmToken : !userProfile.pushSubscription) && (
             <div className="mb-4 bg-blue-600/10 border border-blue-500/20 rounded-[2rem] p-4 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-lg animate-in fade-in slide-in-from-top-4">
               <div className="flex items-center gap-3">
                 <div className="bg-blue-500/20 p-3 rounded-full shrink-0">
@@ -1430,15 +1658,16 @@ const App: React.FC = () => {
           )}
         </>
       ) : currentView === 'settings' ? (
-        <SettingsView currentThemeId={appTheme.id} onSaveTheme={handleSaveTheme} isPro={!!userProfile.isPro} onOpenProModal={handleOpenPro} appLanguage={appLanguage} autoCreateMonth={userProfile.autoCreateMonth} onToggleAutoCreateMonth={handleToggleAutoCreateMonth} />
+        <Suspense fallback={null}><SettingsView currentThemeId={appTheme.id} onSaveTheme={handleSaveTheme} isPro={!!userProfile.isPro} onOpenProModal={handleOpenPro} appLanguage={appLanguage} autoCreateMonth={userProfile.autoCreateMonth} onToggleAutoCreateMonth={handleToggleAutoCreateMonth} /></Suspense>
       ) : currentView === 'long-term' ? (
-        <LongTermView items={longTermTransactions} onAdd={handleLongTermAdd} onEdit={handleLongTermEdit} onDelete={handleLongTermDelete} appLanguage={appLanguage} isPro={!!userProfile.isPro} />
+        <Suspense fallback={null}><LongTermView items={longTermTransactions} onAdd={handleLongTermAdd} onEdit={handleLongTermEdit} onDelete={handleLongTermDelete} appLanguage={appLanguage} isPro={!!userProfile.isPro} /></Suspense>
       ) : currentView === 'motorcycle' ? (
-        <MotorcycleView fuelLogs={fuelLogs} onAddFuelLog={handleFuelLogAdd} onEditFuelLog={handleFuelLogEdit} onDeleteFuelLog={handleFuelLogDelete} appLanguage={appLanguage} />
+        <Suspense fallback={null}><MotorcycleView fuelLogs={fuelLogs} onAddFuelLog={handleFuelLogAdd} onEditFuelLog={handleFuelLogEdit} onDeleteFuelLog={handleFuelLogDelete} appLanguage={appLanguage} /></Suspense>
       ) : (
-        <InvestmentsView investments={investments} onAdd={handleInvestmentAdd} onEdit={handleInvestmentEdit} onDelete={handleInvestmentDelete} onBack={handleGoHome} cdiRate={cdiRate} onUpdateCdiRate={handleInvestmentUpdateRate} isPro={!!userProfile.isPro} onOpenProModal={handleOpenPro} appLanguage={appLanguage} />
+        <Suspense fallback={null}><InvestmentsView investments={investments} onAdd={handleInvestmentAdd} onEdit={handleInvestmentEdit} onDelete={handleInvestmentDelete} onBack={handleGoHome} cdiRate={cdiRate} onUpdateCdiRate={handleInvestmentUpdateRate} isPro={!!userProfile.isPro} onOpenProModal={handleOpenPro} appLanguage={appLanguage} /></Suspense>
       )}
       <BottomNav currentView={currentView} onChangeView={setCurrentView} labels={t.nav || { home: 'INÍCIO', invest: 'INVEST', wallet: 'CARTEIRA', config: 'CONFIG', moto: 'GARAGEM' }} />
+      <Suspense fallback={null}>
       {isAddTransactionOpen && <AddTransactionModal isOpen={isAddTransactionOpen} onClose={handleCloseAddTransaction} onSave={handleSaveTransaction} transactionToEdit={editingTransaction} activeMonthContext={activeMonthContext} appLanguage={appLanguage} />}
       {isAddAccountOpen && <AddAccountModal isOpen={isAddAccountOpen} onClose={handleCloseAddAccount} onSave={handleSaveAccount} accountToEdit={editingAccount} isPro={!!userProfile.isPro} onOpenProModal={handleOpenPro} appLanguage={appLanguage} />}
       {isCalculatorOpen && <CalculatorModal isOpen={isCalculatorOpen} onClose={handleCloseCalculator} appLanguage={appLanguage} />}
@@ -1448,7 +1677,7 @@ const App: React.FC = () => {
           isOpen={isNotepadOpen}
           onClose={handleCloseNotepad}
           initialContent={activeMonth?.notepadContent || ''}
-          initialDrawing={activeMonth?.notepadDrawing || null}
+          initialDrawing={activeMonth ? (activeMonth.id in notepadDrawings ? notepadDrawings[activeMonth.id] : activeMonth.notepadDrawing) : null}
           onSave={handleSaveNotepad}
           appLanguage={appLanguage}
         />
@@ -1463,7 +1692,7 @@ const App: React.FC = () => {
           onDelete={handleDeleteNotification}
           currentUserEmail={currentUserEmail}
           appLanguage={appLanguage}
-          isSubscribedOnBackend={!!userProfile.pushSubscription}
+          isSubscribedOnBackend={Capacitor.isNativePlatform() ? !!userProfile.fcmToken : !!userProfile.pushSubscription}
         />
       )}
       <Suspense fallback={null}>{isAnalyticsOpen && <AnalyticsModal isOpen={isAnalyticsOpen} onClose={handleCloseAnalytics} transactions={transactions} months={enrichedMonths} appLanguage={appLanguage} />}</Suspense>
@@ -1508,6 +1737,7 @@ const App: React.FC = () => {
           labels={tutorialLabels}
         />
       )}
+      </Suspense>
     </div>
   );
 };

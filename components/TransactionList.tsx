@@ -192,8 +192,8 @@ const SwipeableTransactionItem = React.memo<SwipeableTransactionItemProps>(({
   return (
     <div
       data-tour-id={`transaction-item-${index}`}
-      className="relative mb-3 h-24 rounded-2xl bg-[#1c1c1e] overflow-hidden select-none cursor-grab active:cursor-grabbing will-change-transform"
-      style={{ WebkitMaskImage: '-webkit-radial-gradient(white, black)' }}
+      className="relative mb-3 h-24 rounded-2xl bg-[#1c1c1e] overflow-hidden select-none cursor-grab active:cursor-grabbing"
+      style={{ WebkitMaskImage: '-webkit-radial-gradient(white, black)', willChange: (isDragging || offsetX !== 0) ? 'transform' : 'auto' }}
       onTouchStart={onTouchStart}
       onTouchMove={onTouchMove}
       onTouchEnd={onTouchEnd}

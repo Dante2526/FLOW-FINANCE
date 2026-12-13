@@ -1,6 +1,5 @@
 
-
-const CACHE_NAME = 'flow-finance-cache-v3';
+const CACHE_NAME = 'flow-finance-cache-v4';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -8,6 +7,8 @@ const ASSETS_TO_CACHE = [
   '/favicon.svg',
   '/icon-192x192.png'
 ];
+// Teto simples de entradas: assets com hash de deploys antigos não acumulam pra sempre.
+const MAX_CACHE_ENTRIES = 120;
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -33,23 +34,55 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+const trimCache = async (cache) => {
+  const keys = await cache.keys();
+  if (keys.length <= MAX_CACHE_ENTRIES) return;
+  // Remove as entradas mais antigas (ordem de inserção), preservando as do precache.
+  const removable = keys.filter((req) => !ASSETS_TO_CACHE.includes(new URL(req.url).pathname));
+  const excess = keys.length - MAX_CACHE_ENTRIES;
+  await Promise.all(removable.slice(0, excess).map((req) => cache.delete(req)));
+};
+
 self.addEventListener('fetch', (event) => {
-  // Network First strategy with Cache fallback
-  event.respondWith(
-    fetch(event.request)
-      .then((networkResponse) => {
-        // Cache the new response (apenas URLs HTTP nativas, filtrando extensões)
-        if (event.request.method === 'GET' && event.request.url.startsWith('http')) {
+  const { request } = event;
+  if (request.method !== 'GET') return;
+
+  const url = new URL(request.url);
+
+  // Cross-origin (API Supabase, avatares, BrasilAPI, Google Fonts): network-only,
+  // nunca cachear — dado de API não pode vir de cache nem ocupar o storage.
+  if (url.origin !== self.location.origin) return;
+
+  // Navegação/HTML: network-first com fallback pro shell em cache (offline).
+  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html')) {
+    event.respondWith(
+      fetch(request)
+        .then((networkResponse) => {
           const clonedResponse = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, clonedResponse);
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, clonedResponse));
+          return networkResponse;
+        })
+        .catch(() => caches.match(request).then((cached) => cached || caches.match('/index.html')))
+    );
+    return;
+  }
+
+  // Assets same-origin (JS/CSS com hash em /assets/*, imagens, ícones, manifest):
+  // cache-first — são imutáveis por URL; miss vai pra rede e popula o cache.
+  event.respondWith(
+    caches.match(request).then((cached) => {
+      if (cached) return cached;
+      return fetch(request).then((networkResponse) => {
+        if (networkResponse.ok) {
+          const clonedResponse = networkResponse.clone();
+          caches.open(CACHE_NAME).then(async (cache) => {
+            await cache.put(request, clonedResponse);
+            await trimCache(cache);
           });
         }
         return networkResponse;
-      })
-      .catch(() => {
-        return caches.match(event.request);
-      })
+      });
+    })
   );
 });
 

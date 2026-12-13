@@ -33,3 +33,7 @@ android/local.properties
 android/app/release/
 android/app/build/
 android/.gradle/
+
+# WebP da Garagem: gerados no predev/prebuild (scripts/generate-vehicle-images.mjs)
+public/*-400.webp
+public/*-800.webp

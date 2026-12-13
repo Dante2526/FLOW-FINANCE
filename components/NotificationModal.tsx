@@ -3,6 +3,7 @@ import React, { useState, useEffect } from 'react';
 import { X, Bell, Trash2, Mail, CheckCircle2, Send, Share2, DollarSign, MessageSquare, CloudLightning, Loader2, Check } from 'lucide-react';
 import { AppNotification, AppLanguage } from '../types';
 import { saveUserField, VAPID_PUBLIC_KEY } from '../services/supabase';
+import { isNativePushSupported, enableNativePush, disableNativePush, checkNativePushPermission, getNativePushToken } from '../services/pushNotifications';
 import { TRANSLATIONS, getLocale } from '../i18n';
 
 interface Props {
@@ -51,6 +52,8 @@ const NotificationModal: React.FC<Props> = ({
   // State to track if we have a valid browser subscription
   const [hasBrowserSubscription, setHasBrowserSubscription] = useState(false);
   const [isSubscribing, setIsSubscribing] = useState(false);
+  // Android nativo: push é FCM (sem service worker); web segue Web Push.
+  const isNativePush = isNativePushSupported();
 
   const t = TRANSLATIONS[appLanguage].notifications;
   const locale = getLocale(appLanguage);
@@ -59,6 +62,13 @@ const NotificationModal: React.FC<Props> = ({
   // Check permissions and subscription status when modal opens
   useEffect(() => {
     if (isOpen) {
+      if (isNativePush) {
+        checkNativePushPermission().then((permission) => {
+          if (permission) setNotificationPermission(permission);
+        });
+        setHasBrowserSubscription(!!getNativePushToken());
+        return;
+      }
       if ('Notification' in window) {
         setNotificationPermission(Notification.permission);
       }
@@ -84,6 +94,22 @@ const NotificationModal: React.FC<Props> = ({
   }, [isOpen]);
 
   const handleRequestPermission = async () => {
+    if (isNativePush) {
+      if (!currentUserEmail) return;
+      setIsSubscribing(true);
+      try {
+        const { permission, token } = await enableNativePush(currentUserEmail);
+        if (permission) setNotificationPermission(permission);
+        setHasBrowserSubscription(!!token);
+        if (permission === 'granted' && !token) alert(t.alerts.errorPush);
+      } catch (e) {
+        console.error(e);
+        alert(t.alerts.errorPush);
+      } finally {
+        setIsSubscribing(false);
+      }
+      return;
+    }
     if (!('Notification' in window)) return;
     setIsSubscribing(true);
 
@@ -135,6 +161,18 @@ const NotificationModal: React.FC<Props> = ({
   const handleRevoke = async () => {
     if (!currentUserEmail) return;
     setIsSubscribing(true);
+    if (isNativePush) {
+      try {
+        await disableNativePush(currentUserEmail);
+        setHasBrowserSubscription(false);
+        alert(appLanguage === 'pt' ? 'Alertas desativados. Ative novamente para atualizar a credencial!' : 'Alerts disabled.');
+      } catch (e) {
+        console.error("Erro ao revogar:", e);
+      } finally {
+        setIsSubscribing(false);
+      }
+      return;
+    }
     try {
         if ('serviceWorker' in navigator) {
             const registration = await navigator.serviceWorker.getRegistration();
@@ -391,7 +429,7 @@ const NotificationModal: React.FC<Props> = ({
           {activeTab === 'inbox' ? (
             <div className="flex flex-col gap-3">
 
-              {isSubscribedOnBackend ? (
+              {(isSubscribedOnBackend || (isNativePush && hasBrowserSubscription)) ? (
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center justify-between p-3 bg-green-500/10 rounded-2xl border border-green-500/20">
                     <div className="flex items-center gap-2">
@@ -410,7 +448,11 @@ const NotificationModal: React.FC<Props> = ({
                   <div className="p-4 bg-red-500/10 rounded-2xl border border-red-500/20 text-center">
                     <p className="text-red-500 text-xs font-bold mb-1">{t.alerts.errorPermission}</p>
                     <p className="text-[10px] text-gray-500 leading-tight">
-                      {appLanguage === 'pt' ? 'Você negou as permissões. Vá nas configurações do navegador/site para liberar as notificações.' : 
+                      {isNativePush
+                        ? (appLanguage === 'pt' ? 'Você negou as permissões. Vá em Configurações do aparelho > Aplicativos > Flow Finance > Notificações para liberar.' :
+                           appLanguage === 'en' ? 'You denied permissions. Go to device Settings > Apps > Flow Finance > Notifications to enable them.' :
+                           'Has denegado los permisos. Ve a Ajustes del dispositivo > Aplicaciones > Flow Finance > Notificaciones para habilitarlas.')
+                        : appLanguage === 'pt' ? 'Você negou as permissões. Vá nas configurações do navegador/site para liberar as notificações.' :
                        appLanguage === 'en' ? 'You denied permissions. Go to browser/site settings to enable notifications.' :
                        'Has denegado los permisos. Ve a la configuración del navegador/sitio para habilitar las notificaciones.'}
                     </p>

@@ -41,6 +41,12 @@ interface Props {
   appLanguage: AppLanguage;
 }
 
+// Variantes WebP redimensionadas geradas a partir dos JPG originais (public/*-400.webp, *-800.webp).
+const vehicleSrcSet = (imageUrl: string) => {
+  const base = imageUrl.replace(/\.jpg$/, '');
+  return `${base}-400.webp 400w, ${base}-800.webp 800w`;
+};
+
 const MONTH_NAMES_PT = [
   'JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO',
   'JULHO', 'AGOSTO', 'SETEMBRO', 'OUTUBRO', 'NOVEMBRO', 'DEZEMBRO'
@@ -679,62 +685,107 @@ const MotorcycleView: React.FC<Props> = ({
   }, []);
 
   // 3D Animated Studio State
+  // A animação roda via refs + style direto no DOM: nenhum setState por frame,
+  // então o restante da Garagem (stats, lista) não re-renderiza a 60fps.
   const [headlightOn, setHeadlightOn] = useState<boolean>(true);
   const [is3DAnimActive, setIs3DAnimActive] = useState<boolean>(true);
-  const [animPhase, setAnimPhase] = useState<number>(0);
+  const [isFormOpen, setIsFormOpen] = useState<boolean>(false);
   const isUserInteractingRef = useRef<boolean>(false);
-  const [manualTilt, setManualTilt] = useState<{ rx: number; ry: number; glareX: number; glareY: number }>({
-    rx: 0,
-    ry: 0,
-    glareX: 50,
-    glareY: 35
-  });
+  const manualTiltRef = useRef<{ rx: number; ry: number; glareX: number; glareY: number } | null>(null);
+  const animPhaseRef = useRef<number>(0);
+  const is3DAnimActiveRef = useRef<boolean>(true);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const stageCardRef = useRef<HTMLDivElement | null>(null);
+  const glareRef = useRef<HTMLDivElement | null>(null);
+  const reflectionRef = useRef<HTMLDivElement | null>(null);
 
-  // Smooth Continuous 3D Studio Animation Loop
-  useEffect(() => {
-    if (!is3DAnimActive || isVehicleSelectorOpen) return;
-    let rafId: number;
-    let start: number | null = null;
-
-    const tick = (timestamp: number) => {
-      if (start === null) start = timestamp;
-      const elapsed = (timestamp - start) / 1000;
-      setAnimPhase(elapsed);
-      rafId = requestAnimationFrame(tick);
-    };
-
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [is3DAnimActive, isVehicleSelectorOpen]);
-
-  // Computed 3D transform combining continuous 3D studio animation + user touch/mouse tilt
-  const computed3D = useMemo(() => {
-    if (isUserInteractingRef.current) {
+  // Mesmo cálculo visual de antes (sin/cos, amplitudes, glare), só sem estado React.
+  const computeStudio = useCallback((phase: number) => {
+    if (manualTiltRef.current) {
       return {
-        rx: manualTilt.rx,
-        ry: manualTilt.ry,
+        rx: manualTiltRef.current.rx,
+        ry: manualTiltRef.current.ry,
         translateY: 0,
         scale: 1.03,
-        glareX: manualTilt.glareX,
-        glareY: manualTilt.glareY
+        glareX: manualTiltRef.current.glareX,
+        glareY: manualTiltRef.current.glareY
       };
     }
-    if (!is3DAnimActive) {
+    if (!is3DAnimActiveRef.current) {
       return { rx: 0, ry: 0, translateY: 0, scale: 1.0, glareX: 50, glareY: 35 };
     }
-    // Smooth 3D breathing & orbital showroom motion
-    const ry = Math.sin(animPhase * 1.15) * 8.5;
-    const rx = Math.cos(animPhase * 0.85) * 4.2;
-    const translateY = Math.sin(animPhase * 1.7) * -5.5;
-    const scale = 1.02 + Math.sin(animPhase * 0.9) * 0.015;
-    const glareX = Math.round(50 + Math.sin(animPhase * 1.15) * 32);
-    const glareY = Math.round(36 + Math.cos(animPhase * 0.85) * 18);
+    return {
+      ry: Math.sin(phase * 1.15) * 8.5,
+      rx: Math.cos(phase * 0.85) * 4.2,
+      translateY: Math.sin(phase * 1.7) * -5.5,
+      scale: 1.02 + Math.sin(phase * 0.9) * 0.015,
+      glareX: Math.round(50 + Math.sin(phase * 1.15) * 32),
+      glareY: Math.round(36 + Math.cos(phase * 0.85) * 18)
+    };
+  }, []);
 
-    return { rx, ry, translateY, scale, glareX, glareY };
-  }, [animPhase, is3DAnimActive, manualTilt]);
+  const paintStudio = useCallback(() => {
+    const v = computeStudio(animPhaseRef.current);
+    if (stageCardRef.current) {
+      stageCardRef.current.style.transform = `translate3d(0, ${v.translateY}px, 0) rotateX(${v.rx}deg) rotateY(${v.ry}deg) scale(${v.scale})`;
+    }
+    if (glareRef.current) {
+      glareRef.current.style.background = `radial-gradient(circle at ${v.glareX}% ${v.glareY}%, rgba(255,255,255,0.18), transparent 55%)`;
+    }
+    if (reflectionRef.current) {
+      reflectionRef.current.style.transform = `translate3d(0, ${v.translateY * -0.4}px, 0) scale(${v.scale})`;
+    }
+  }, [computeStudio]);
+
+  // Loop da animação: pausa com seletor/formulário abertos, aba oculta ou card fora da tela.
+  useEffect(() => {
+    is3DAnimActiveRef.current = is3DAnimActive;
+    if (isVehicleSelectorOpen) return;
+    if (!is3DAnimActive || isFormOpen) {
+      paintStudio();
+      return;
+    }
+    let rafId = 0;
+    let lastTs = 0;
+    let running = false;
+    let inView = true;
+
+    const tick = (timestamp: number) => {
+      if (lastTs) animPhaseRef.current += (timestamp - lastTs) / 1000;
+      lastTs = timestamp;
+      if (!manualTiltRef.current) paintStudio();
+      rafId = requestAnimationFrame(tick);
+    };
+    const start = () => {
+      if (running || document.hidden || !inView) return;
+      running = true;
+      lastTs = 0;
+      rafId = requestAnimationFrame(tick);
+    };
+    const stop = () => {
+      running = false;
+      cancelAnimationFrame(rafId);
+    };
+    const onVisibility = () => (document.hidden ? stop() : start());
+    document.addEventListener('visibilitychange', onVisibility);
+
+    let observer: IntersectionObserver | null = null;
+    if (stageRef.current && typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver((entries) => {
+        inView = entries[0]?.isIntersecting ?? true;
+        if (inView) start(); else stop();
+      }, { threshold: 0.01 });
+      observer.observe(stageRef.current);
+    }
+    start();
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+      observer?.disconnect();
+    };
+  }, [is3DAnimActive, isVehicleSelectorOpen, isFormOpen, paintStudio]);
 
   // Form / Modal State for Adding or Editing Refueling
-  const [isFormOpen, setIsFormOpen] = useState<boolean>(false);
   const [editingLog, setEditingLog] = useState<FuelLog | null>(null);
   const [amountInput, setAmountInput] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<FuelPaymentMethod>('pix');
@@ -764,8 +815,7 @@ const MotorcycleView: React.FC<Props> = ({
     if (scrollParent) scrollParent.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Interactive 3D tilt on Studio Card
-  const stageRef = useRef<HTMLDivElement | null>(null);
+  // Interactive 3D tilt on Studio Card (ref + DOM direto, sem re-render por pointermove)
   const handleStageMove = useCallback((clientX: number, clientY: number) => {
     if (!stageRef.current) return;
     isUserInteractingRef.current = true;
@@ -774,18 +824,22 @@ const MotorcycleView: React.FC<Props> = ({
     const relY = (clientY - rect.top) / rect.height;
     const ry = (relX - 0.5) * 20;
     const rx = (0.5 - relY) * 13;
-    setManualTilt({
+    manualTiltRef.current = {
       rx,
       ry,
       glareX: Math.round(relX * 100),
       glareY: Math.round(relY * 100)
-    });
-  }, []);
+    };
+    if (stageCardRef.current) stageCardRef.current.style.transition = 'transform 120ms ease-out';
+    paintStudio();
+  }, [paintStudio]);
 
   const handleStageReset = useCallback(() => {
     isUserInteractingRef.current = false;
-    setManualTilt({ rx: 0, ry: 0, glareX: 50, glareY: 35 });
-  }, []);
+    manualTiltRef.current = null;
+    if (stageCardRef.current) stageCardRef.current.style.transition = 'none';
+    paintStudio();
+  }, [paintStudio]);
 
   // Parse Date helper
   const parseLogYearMonth = (dateStr: string) => {
@@ -1221,6 +1275,10 @@ const MotorcycleView: React.FC<Props> = ({
             <div className="h-24 sm:h-32 w-full bg-[#0a0a0b] relative overflow-hidden">
               <img
                 src="/fz25-2026-3d.jpg"
+                srcSet={vehicleSrcSet('/fz25-2026-3d.jpg')}
+                sizes="(max-width: 640px) 50vw, 400px"
+                loading="lazy"
+                decoding="async"
                 alt="Motos 3D"
                 className="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-500"
               />
@@ -1265,6 +1323,10 @@ const MotorcycleView: React.FC<Props> = ({
             <div className="h-24 sm:h-32 w-full bg-[#0a0a0b] relative overflow-hidden">
               <img
                 src="/car-2026-3d.jpg"
+                srcSet={vehicleSrcSet('/car-2026-3d.jpg')}
+                sizes="(max-width: 640px) 50vw, 400px"
+                loading="lazy"
+                decoding="async"
                 alt="Carros 3D"
                 className="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-500"
               />
@@ -1367,6 +1429,10 @@ const MotorcycleView: React.FC<Props> = ({
                     <div className="w-20 h-14 rounded-xl overflow-hidden bg-[#0a0a0b] border border-white/10 shrink-0 relative">
                       <img
                         src={v.imageUrl}
+                        srcSet={vehicleSrcSet(v.imageUrl)}
+                        sizes="80px"
+                        loading="lazy"
+                        decoding="async"
                         alt={v.model}
                         className="w-full h-full object-cover object-center"
                         style={{ filter: v.hueRotate }}
@@ -1576,25 +1642,30 @@ const MotorcycleView: React.FC<Props> = ({
           >
             {/* Animated 3D Showroom Floor Reflection Ring */}
             <div
+              ref={reflectionRef}
               className="absolute bottom-2 left-1/2 -translate-x-1/2 w-[82%] h-8 rounded-full pointer-events-none transition-transform duration-300"
               style={{
                 background: `radial-gradient(ellipse at center, ${currentVehicle.accentHex}40 0%, transparent 72%)`,
-                transform: `translate3d(0, ${computed3D.translateY * -0.4}px, 0) scale(${computed3D.scale})`,
+                transform: 'translate3d(0, 0px, 0) scale(1.02)',
                 filter: 'blur(6px)'
               }}
             />
 
             <div
+              ref={stageCardRef}
               className="relative w-full will-change-transform"
               style={{
-                transform: `translate3d(0, ${computed3D.translateY}px, 0) rotateX(${computed3D.rx}deg) rotateY(${computed3D.ry}deg) scale(${computed3D.scale})`,
+                transform: 'translate3d(0, 0px, 0) rotateX(4.2deg) rotateY(0deg) scale(1.02)',
                 transformStyle: 'preserve-3d',
-                transition: isUserInteractingRef.current ? 'transform 120ms ease-out' : 'none'
+                transition: 'none'
               }}
             >
               {/* 3D Studio Render Image of Vehicle */}
               <img
                 src={currentVehicle.imageUrl}
+                srcSet={vehicleSrcSet(currentVehicle.imageUrl)}
+                sizes="(max-width: 640px) 100vw, 800px"
+                decoding="async"
                 alt={`${currentVehicle.brand} ${currentVehicle.model} 3D`}
                 className="w-full h-[215px] sm:h-[310px] object-cover object-center block transition-all duration-500"
                 style={{ filter: currentVehicle.hueRotate }}
@@ -1603,9 +1674,10 @@ const MotorcycleView: React.FC<Props> = ({
 
               {/* Animated Dynamic Specular 3D Light Reflection */}
               <div
+                ref={glareRef}
                 className="absolute inset-0 pointer-events-none"
                 style={{
-                  background: `radial-gradient(circle at ${computed3D.glareX}% ${computed3D.glareY}%, rgba(255,255,255,0.18), transparent 55%)`
+                  background: 'radial-gradient(circle at 50% 54%, rgba(255,255,255,0.18), transparent 55%)'
                 }}
               />
 

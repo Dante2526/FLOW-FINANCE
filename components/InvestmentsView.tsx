@@ -5,6 +5,34 @@ import { InvestmentIcon } from './Icons';
 import AddInvestmentModal from './AddInvestmentModal';
 import { TRANSLATIONS, getLocale } from '../i18n';
 
+// Cache da taxa Selic/CDI: módulo + localStorage com TTL de 6h, pra não buscar
+// na BrasilAPI a cada montagem da aba (troca de aba remonta a view).
+const CDI_CACHE_KEY = 'flow_cdi_cache';
+const CDI_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+let cdiMemoryCache: { rate: number; ts: number } | null = null;
+let cdiInFlight: Promise<number | null> | null = null;
+
+const readCdiCache = (): number | null => {
+  const now = Date.now();
+  if (cdiMemoryCache && now - cdiMemoryCache.ts < CDI_CACHE_TTL_MS) return cdiMemoryCache.rate;
+  try {
+    const raw = localStorage.getItem(CDI_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.rate === 'number' && now - parsed.ts < CDI_CACHE_TTL_MS) {
+        cdiMemoryCache = parsed;
+        return parsed.rate;
+      }
+    }
+  } catch { /* cache inválido: busca na rede */ }
+  return null;
+};
+
+const writeCdiCache = (rate: number) => {
+  cdiMemoryCache = { rate, ts: Date.now() };
+  try { localStorage.setItem(CDI_CACHE_KEY, JSON.stringify(cdiMemoryCache)); } catch { /* storage cheio/indisponível */ }
+};
+
 interface Props {
   investments: Investment[];
   onAdd: (inv: Omit<Investment, 'id'>) => void;
@@ -92,7 +120,7 @@ const SwipeableInvestmentItem: React.FC<SwipeableItemProps> = React.memo(({ inv,
   };
 
   return (
-    <div className="relative h-20 rounded-2xl overflow-hidden select-none cursor-grab active:cursor-grabbing will-change-transform">
+    <div className="relative h-20 rounded-2xl overflow-hidden select-none cursor-grab active:cursor-grabbing" style={{ willChange: offsetX !== 0 ? 'transform' : 'auto' }}>
       <div className={`absolute inset-0 flex justify-between transition-all duration-200 ${offsetX === 0 ? 'opacity-0 invisible' : 'opacity-100 visible'}`}>
         <button onClick={() => { onEdit(inv); setOffsetX(0); }} className="w-20 h-full bg-yellow-600 flex items-center justify-center text-white pl-2"><Edit2 className="w-6 h-6" /></button>
         <button onClick={() => onDelete(inv.id)} className="w-20 h-full bg-red-600 flex items-center justify-center text-white pr-2"><Trash2 className="w-6 h-6" /></button>
@@ -129,25 +157,45 @@ const InvestmentsView: React.FC<Props> = ({ investments, onAdd, onEdit, onDelete
   const currencySymbol = appLanguage === 'pt' ? 'R$' : appLanguage === 'en' ? '$' : '€';
 
   useEffect(() => {
+    const cachedRate = readCdiCache();
+    if (cachedRate !== null) {
+      if (cachedRate !== cdiRate) onUpdateCdiRate(cachedRate);
+      return;
+    }
+    const controller = new AbortController();
     const fetchCdi = async () => {
       setIsFetchingCdi(true);
       try {
-        const response = await fetch('https://brasilapi.com.br/api/taxas/v1');
-        if (!response.ok) throw new Error('Network fail');
-        const data = await response.json();
-        const selic = data.find((item: any) => item.nome === 'Selic');
-        if (selic && selic.valor) {
-          const apiRate = parseFloat(selic.valor);
-          if (!isNaN(apiRate) && apiRate > 0 && apiRate !== cdiRate) onUpdateCdiRate(apiRate);
+        if (!cdiInFlight) {
+          cdiInFlight = (async () => {
+            const response = await fetch('https://brasilapi.com.br/api/taxas/v1', { signal: controller.signal });
+            if (!response.ok) throw new Error('Network fail');
+            const data = await response.json();
+            const selic = data.find((item: any) => item.nome === 'Selic');
+            if (selic && selic.valor) {
+              const apiRate = parseFloat(selic.valor);
+              if (!isNaN(apiRate) && apiRate > 0) {
+                writeCdiCache(apiRate);
+                return apiRate;
+              }
+            }
+            return null;
+          })().finally(() => { cdiInFlight = null; });
         }
-      } catch (error) {
+        const apiRate = await cdiInFlight;
+        if (apiRate !== null && apiRate !== cdiRate) onUpdateCdiRate(apiRate);
+      } catch (error: any) {
         // Silently catch fetch errors to prevent "Failed to Fetch" alert
-        console.warn("CDI Fetch blocked or failed:", error);
+        if (error?.name !== 'AbortError') {
+          console.warn("CDI Fetch blocked or failed:", error);
+        }
       } finally {
-        setIsFetchingCdi(false);
+        if (!controller.signal.aborted) setIsFetchingCdi(false);
       }
     };
     fetchCdi();
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {

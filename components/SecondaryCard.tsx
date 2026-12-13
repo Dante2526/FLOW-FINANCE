@@ -184,7 +184,8 @@ const SecondaryCard: React.FC<Props> = ({
     <div 
       data-card-id={account.id}
       data-tour-id="account-card"
-      className="relative w-full h-40 rounded-[2.5rem] overflow-hidden select-none will-change-transform"
+      className="relative w-full h-40 rounded-[2.5rem] overflow-hidden select-none"
+      style={{ willChange: offsetX !== 0 ? 'transform' : 'auto' }}
       onDragEnter={handleDragEnter}
       onDragOver={(e) => e.preventDefault()}
       onDragEnd={onDragEnd}
